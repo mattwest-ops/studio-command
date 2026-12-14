@@ -37,7 +37,6 @@ body { background:var(--bg); color:var(--text); font-family:'DM Sans',sans-serif
 .event-slot:hover { background:var(--surface2); }
 .event-slot.all-day { border:1px solid var(--border); border-left:2px solid var(--text-dim); background:transparent; }
 .event-slot.stoke { border-left-color:var(--orange); }
-.event-slot.tcr { border-left-color:var(--yellow); }
 .event-name { font-size:13px; font-weight:500; line-height:1.3; }
 .event-time { font-family:'DM Mono',monospace; font-size:10px; color:var(--text-dim); margin-top:3px; }
 .event-location { font-size:11px; color:var(--text-mid); margin-top:2px; }
@@ -47,6 +46,7 @@ body { background:var(--bg); color:var(--text); font-family:'DM Sans',sans-serif
 .section-tag { font-family:'Bebas Neue',sans-serif; font-size:11px; letter-spacing:0.3em; padding:3px 10px; border:1px solid; }
 .section-tag.fire { color:var(--red); border-color:var(--red); background:rgba(255,59,59,0.06); }
 .section-tag.week { color:var(--orange); border-color:var(--orange); background:rgba(255,140,0,0.06); }
+.section-tag.deck { color:var(--blue); border-color:var(--blue); background:rgba(79,195,247,0.06); }
 .section-tag.done { color:var(--green); border-color:var(--green); background:rgba(0,200,83,0.06); }
 .section-count { font-family:'DM Mono',monospace; font-size:11px; color:var(--text-dim); }
 .task-card { display:flex; align-items:flex-start; gap:12px; padding:10px 0; border-bottom:1px solid var(--border); cursor:pointer; transition:padding-left 0.15s; }
@@ -55,6 +55,7 @@ body { background:var(--bg); color:var(--text); font-family:'DM Sans',sans-serif
 .task-indicator { width:3px; height:32px; flex-shrink:0; margin-top:2px; }
 .task-indicator.fire { background:var(--red); }
 .task-indicator.week { background:var(--orange); }
+.task-indicator.deck { background:var(--blue); }
 .task-indicator.done { background:var(--green); }
 .task-name { font-size:13px; font-weight:500; line-height:1.4; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .task-meta { display:flex; gap:8px; align-items:center; margin-top:3px; }
@@ -175,6 +176,13 @@ body { background:var(--bg); color:var(--text); font-family:'DM Sans',sans-serif
     </div>
     <div class="task-section">
       <div class="section-header">
+        <div class="section-tag deck">🎯 On Deck</div>
+        <div class="section-count" id="deckCount"></div>
+      </div>
+      <div id="deckTasks"><div class="loading">Loading</div></div>
+    </div>
+    <div class="task-section">
+      <div class="section-header">
         <div class="section-tag done">✅ Done This Week</div>
         <div class="section-count" id="doneCount"></div>
       </div>
@@ -189,8 +197,7 @@ const GOOGLE_SCOPES = 'https://www.googleapis.com/auth/calendar.readonly';
 const STORAGE_KEY = 'studioCommand_v3';
 const GTOKEN_KEY = 'studioCommand_googleToken';
 const CALENDARS = [
-  { id: 'primary', label: 'Stoke Foundry', cls: 'stoke' },
-  { id: 'c_2c775bafd021b5e84298f4b5c65b27fd1aa2cd4de7db5963ed2d659f80212330@group.calendar.google.com', label: 'TCR Media', cls: 'tcr' }
+  { id: 'primary', label: 'Stoke Foundry', cls: 'stoke' }
 ];
 
 // Boards to EXCLUDE from monitoring (middleman boards no longer needed)
@@ -352,11 +359,11 @@ async function trelloGet(path, key, token) {
 async function loadTrelloTasks() {
   const cfg = getConfig();
   if (!cfg.key) {
-    ['fireTasks','weekTasks','doneTasks'].forEach(id => document.getElementById(id).innerHTML='<div class="empty">Connect Trello in settings ⚙</div>');
+    ['fireTasks','weekTasks','deckTasks','doneTasks'].forEach(id => document.getElementById(id).innerHTML='<div class="empty">Connect Trello in settings ⚙</div>');
     return;
   }
   if (!cfg.boardIds || !cfg.boardIds.length) {
-    document.getElementById('fireTasks').innerHTML = '<div class="empty">No boards selected — open ⚙ to configure</div>';
+    ['fireTasks','weekTasks','deckTasks','doneTasks'].forEach(id => document.getElementById(id).innerHTML='<div class="empty">No boards selected — open ⚙ to configure</div>');
     return;
   }
 
@@ -365,12 +372,12 @@ async function loadTrelloTasks() {
     const boardData = await Promise.all(cfg.boardIds.map(async boardId => {
       const [lists, cards] = await Promise.all([
         trelloGet(`/boards/${boardId}/lists?fields=id,name`, cfg.key, cfg.token),
-        trelloGet(`/boards/${boardId}/cards?fields=name,due,dueComplete,idList,shortUrl,dateLastActivity`, cfg.key, cfg.token)
+        trelloGet(`/boards/${boardId}/cards?fields=name,due,dueComplete,idList,shortUrl,dateLastActivity,pos`, cfg.key, cfg.token)
       ]);
       return { boardId, boardName: cfg.boardNames[boardId]||boardId, lists, cards };
     }));
 
-    const fire = [], week = [], done = [];
+    const fire = [], week = [], done = [], deck = [];
     const now = new Date();
 
     // Week boundaries — Mon to Sun of current week
@@ -407,19 +414,21 @@ async function loadTrelloTasks() {
           return; // Always return — never let completed cards hit fire/week
         }
 
-        // No due date — skip (can't categorize without one)
-        if (!dueDate) return;
-
         // Overdue — due date is before today, not complete
-        if (dueDate < now) {
+        if (dueDate && dueDate < now) {
           fire.push(card);
           return;
         }
 
         // Due this week (today through Sunday), not complete
-        if (dueDate >= now && dueDate <= sunday) {
+        if (dueDate && dueDate <= sunday) {
           week.push(card);
           return;
+        }
+
+        // On Deck — anything left in an "On Deck" list, in board order
+        if (/^\s*on deck\s*$/i.test(listName)) {
+          deck.push(card);
         }
       });
     });
@@ -427,6 +436,9 @@ async function loadTrelloTasks() {
     const byDue = a => a.sort((x,y) => new Date(x.due)-new Date(y.due));
     renderTasks('fireTasks', 'fireCount', byDue(fire), 'fire');
     renderTasks('weekTasks', 'weekCount', byDue(week), 'week');
+    deck.sort((x,y) => (x.pos||0)-(y.pos||0));
+    renderTasks('deckTasks', 'deckCount', deck.slice(0,5), 'deck');
+    if (deck.length > 5) document.getElementById('deckCount').textContent = `top 5 of ${deck.length}`;
     renderTasks('doneTasks', 'doneCount', done, 'done');
 
     document.getElementById('statusDot').style.background = 'var(--green)';
