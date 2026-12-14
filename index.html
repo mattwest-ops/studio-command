@@ -368,16 +368,6 @@ async function loadTrelloTasks() {
   }
 
   try {
-    // Fetch all selected boards in parallel
-    const boardData = await Promise.all(cfg.boardIds.map(async boardId => {
-      const [lists, cards] = await Promise.all([
-        trelloGet(`/boards/${boardId}/lists?fields=id,name`, cfg.key, cfg.token),
-        trelloGet(`/boards/${boardId}/cards?fields=name,due,dueComplete,idList,shortUrl,dateLastActivity,pos`, cfg.key, cfg.token)
-      ]);
-      return { boardId, boardName: cfg.boardNames[boardId]||boardId, lists, cards };
-    }));
-
-    const fire = [], week = [], done = [], deck = [];
     const now = new Date();
 
     // Week boundaries — Mon to Sun of current week
@@ -389,13 +379,36 @@ async function loadTrelloTasks() {
     sunday.setDate(monday.getDate() + 6);
     sunday.setHours(23,59,59,999);
 
-    // Done this week = completed since last Monday
-    const weekAgo = new Date(monday);
+    // Fetch all selected boards in parallel, plus this week's completion events
+    const boardData = await Promise.all(cfg.boardIds.map(async boardId => {
+      const [lists, cards, actions] = await Promise.all([
+        trelloGet(`/boards/${boardId}/lists?fields=id,name`, cfg.key, cfg.token),
+        trelloGet(`/boards/${boardId}/cards?fields=name,due,dueComplete,idList,shortUrl,dateLastActivity,pos`, cfg.key, cfg.token),
+        trelloGet(`/boards/${boardId}/actions?filter=updateCard:dueComplete,updateCard:idList&since=${monday.toISOString()}&limit=1000`, cfg.key, cfg.token).catch(() => [])
+      ]);
+      return { boardId, boardName: cfg.boardNames[boardId]||boardId, lists, cards, actions };
+    }));
 
-    boardData.forEach(({ boardName, lists, cards }) => {
+    const fire = [], week = [], done = [], deck = [];
+    const isDoneList = name => /(^|\W)(done|completed?)(\W|$)/i.test(name || '');
+
+    boardData.forEach(({ boardName, lists, cards, actions }) => {
       // Build list name lookup — skip backlog lists
       const listMap = {};
       lists.forEach(l => { listMap[l.id] = l.name; });
+
+      // When each card was finished this week: checked off, or moved into a Done list
+      const finishedAt = {};
+      (actions || []).forEach(a => {
+        const d = a.data || {};
+        const cardId = d.card && d.card.id;
+        if (!cardId) return;
+        const checkedOff = d.card.dueComplete === true && d.old && d.old.dueComplete === false;
+        const movedToDone = d.listAfter && isDoneList(d.listAfter.name);
+        if (!checkedOff && !movedToDone) return;
+        const when = new Date(a.date);
+        if (!finishedAt[cardId] || when > finishedAt[cardId]) finishedAt[cardId] = when;
+      });
 
       cards.forEach(c => {
         const listName = listMap[c.idList] || '';
@@ -406,12 +419,14 @@ async function loadTrelloTasks() {
         // Skip backlog
         if (/backlog/i.test(listName)) return;
 
-        // Completed cards — only show if last active since this Monday
-        if (c.dueComplete) {
-          if (lastActive && lastActive >= monday && lastActive.getFullYear() === now.getFullYear()) {
+        // Completed = due date checked off, or sitting in a Done/Completed list.
+        // Only counts as Done This Week if it was finished since Monday.
+        if (c.dueComplete || isDoneList(listName)) {
+          if (finishedAt[c.id]) {
+            card._finishedAt = finishedAt[c.id];
             done.push(card);
           }
-          return; // Always return — never let completed cards hit fire/week
+          return; // Never let completed cards hit fire/week/deck
         }
 
         // Overdue — due date is before today, not complete
@@ -439,6 +454,7 @@ async function loadTrelloTasks() {
     deck.sort((x,y) => (x.pos||0)-(y.pos||0));
     renderTasks('deckTasks', 'deckCount', deck.slice(0,5), 'deck');
     if (deck.length > 5) document.getElementById('deckCount').textContent = `top 5 of ${deck.length}`;
+    done.sort((x,y) => y._finishedAt - x._finishedAt);
     renderTasks('doneTasks', 'doneCount', done, 'done');
 
     document.getElementById('statusDot').style.background = 'var(--green)';
@@ -455,13 +471,15 @@ function renderTasks(cid, kid, cards, type) {
   document.getElementById(kid).textContent = `${cards.length} card${cards.length!==1?'s':''}`;
   if (!cards.length) { document.getElementById(cid).innerHTML = '<div class="empty">Nothing here</div>'; return; }
   document.getElementById(cid).innerHTML = cards.map(c => {
-    const d = type==='done' ? {label:'DONE',cls:'complete'} : dueS(c.due);
+    const d = type==='done'
+      ? {label:'DONE ' + (c._finishedAt ? c._finishedAt.toLocaleDateString('en-US',{weekday:'short'}).toUpperCase() : ''), cls:'complete'}
+      : dueS(c.due);
     return `<div class="task-card" onclick="window.open('${c.shortUrl}','_blank')">
       <div class="task-indicator ${type}"></div>
       <div style="flex:1;min-width:0;">
         <div class="task-name">${esc(c.name)}</div>
         <div class="task-meta">
-          ${c.due ? `<span class="task-due ${d.cls}">${d.label}</span>` : ''}
+          ${(c.due || type==='done') ? `<span class="task-due ${d.cls}">${d.label}</span>` : ''}
           ${c._boardName ? `<span class="task-board">${esc(c._boardName)}</span>` : ''}
         </div>
       </div>
